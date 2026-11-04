@@ -809,6 +809,14 @@ if ($consumerRows.Count -gt 0) {
             Write-Host ("  {0} (PID {1}) | user: {2} | session: {3} | service: {4} | runs: {5} | via: {6}" -f $c.ProcessName, $c.PID, $c.User, $c.SessionId, $svc, $runs, $c.DetectedBy)
         }
     }
+} else {
+    Write-Host ""
+    $runningHomes = @($rowsSorted | Where-Object { $_.EvidenceLevel -like "1-*" -and $_.Type -ne "launcher" })
+    if ($runningHomes.Count -gt 0) {
+        Write-Info ("WARNING: {0} Java home(s) are marked '1-Running now' but no process detail was captured. Look for red error text earlier in this output and send it over." -f $runningHomes.Count)
+    } else {
+        Write-Info "Who is using Java right now: none detected. Either nothing was running during the scan, or the running Java was started from outside these folders or embeds the JVM (try -CheckLoadedJvm)."
+    }
 }
 if ($IncludeJars.IsPresent) {
     $highlightCount = @($jarRows | Where-Object { $_.Highlight -eq "MATCH" }).Count
