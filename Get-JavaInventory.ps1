@@ -65,6 +65,12 @@
     Regex used to flag JAR file names of interest in the JAR list.
     Default: "log4j". Only used with -IncludeJars.
 
+.PARAMETER CheckLoadedJvm
+    Also checks the loaded modules of every running process for jvm.dll, to
+    find processes that embed a JVM without being called java.exe (for
+    example service wrappers such as Tomcat's). It reads the module list of
+    every process, so it is slower and heavier; leave it off unless needed.
+
 .EXAMPLE
     .\Get-JavaInventory.ps1
     Scans all fixed drives and writes the CSV files.
@@ -83,6 +89,15 @@
     tokens, keys, credentials in URLs, long random-looking strings) are masked
     with ***, but this masking is best effort and cannot catch every format.
     Review the CSV before sharing it, and keep it in the restricted folder.
+
+    Who is using each Java: the console summary lists, under each Java home,
+    every running process tied to it with the owner account, session, service
+    name, and what it runs (jar or main class). This is shown on screen only
+    and is not written to a file, but it includes user names, so treat what
+    you copy out of the console as sensitive. With -IncludeJars, the console
+    also lists the JARs referenced by a running Java. Relative classpaths
+    cannot be resolved (the working directory of a process is not available),
+    so a JAR can be in use without being flagged.
 #>
 
 [CmdletBinding()]
@@ -91,7 +106,8 @@ param(
     [int]$ScanDepth = 8,
     [string]$OutputDir = (Join-Path $env:ProgramData "Java_Inventory"),
     [switch]$IncludeJars,
-    [string]$JarHighlight = "log4j"
+    [string]$JarHighlight = "log4j",
+    [switch]$CheckLoadedJvm
 )
 
 $ErrorActionPreference = "Continue"
@@ -271,10 +287,26 @@ Write-Info "Drives: $($driveRoots -join ', ') | Scan depth: $ScanDepth | Jars: $
 Write-Info "Collecting running processes, services, scheduled tasks and registry references..."
 
 $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-    Select-Object ProcessId, Name, ExecutablePath, CommandLine)
+    Select-Object ProcessId, ParentProcessId, SessionId, Name, ExecutablePath, CommandLine, CreationDate)
+
+$procById = @{}
+foreach ($pr in $procs) { $procById[[int]$pr.ProcessId] = $pr }
 
 $services = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
-    Select-Object Name, State, PathName)
+    Select-Object Name, State, PathName, ProcessId)
+
+# Optional: processes that embed a JVM without being called java.exe (Tomcat wrappers, etc.).
+$loadedJvm = @{}
+if ($CheckLoadedJvm.IsPresent) {
+    Write-Info "Checking loaded modules of every process for jvm.dll (this can take a while)..."
+    foreach ($proc in (Get-Process -ErrorAction SilentlyContinue)) {
+        try {
+            $mod = $proc.Modules | Where-Object { $_.ModuleName -ieq "jvm.dll" } | Select-Object -First 1
+            if ($mod) { $loadedJvm[[int]$proc.Id] = [string]$mod.FileName }
+        } catch { }
+    }
+    Write-Info ("  {0} process(es) have jvm.dll loaded" -f $loadedJvm.Count)
+}
 
 $taskActions = New-Object System.Collections.Generic.List[object]
 try {
@@ -342,6 +374,35 @@ $registered = @(Get-ItemProperty $uninstallRoots -ErrorAction SilentlyContinue |
     Where-Object { $_.DisplayName -and $_.DisplayName -match '\b(Java|JDK|JRE|OpenJDK|Temurin|Adoptium|Zulu|Corretto|Semeru|Liberica|IcedTea)\b' } |
     Select-Object DisplayName, DisplayVersion, Publisher, InstallLocation, InstallDate, UninstallString)
 
+function Get-ProcessOwnerText {
+    param([int]$ProcessId)
+    try {
+        $cim = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $ProcessId) -ErrorAction Stop
+        $o = Invoke-CimMethod -InputObject $cim -MethodName GetOwner -ErrorAction Stop
+        if ($o -and $o.User) {
+            if ($o.Domain) { return ("{0}\{1}" -f $o.Domain, $o.User) }
+            return [string]$o.User
+        }
+    } catch { }
+    return "(unknown)"
+}
+
+# Best-effort: what does this Java process run? (-jar x.jar, a main class, or a module)
+function Get-JavaMainTarget {
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return "" }
+    if ($CommandLine -match '(?i)\s-jar\s+("[^"]+"|\S+)') {
+        return ("jar: " + $Matches[1].Trim('"'))
+    }
+    if ($CommandLine -match '(?i)\s(?:-cp|-classpath|--class-path)\s+("[^"]+"|\S+)(?:\s+-\S+)*\s+([^\s-]\S*)') {
+        return ("class: " + $Matches[2])
+    }
+    if ($CommandLine -match '(?i)\s(?:-m|--module)\s+(\S+)') {
+        return ("module: " + $Matches[1])
+    }
+    return ""
+}
+
 function Get-UsageEvidence {
     param([string]$Prefix)
 
@@ -349,7 +410,23 @@ function Get-UsageEvidence {
     $viaCmd  = @($procs | Where-Object {
         -not (Test-UnderPrefix $_.ExecutablePath $Prefix) -and (Test-TextHasPath $_.CommandLine $Prefix)
     })
-    $runningAll = @($running) + @($viaCmd)
+    $viaJvm  = @($procs | Where-Object {
+        $loadedJvm.ContainsKey([int]$_.ProcessId) -and (Test-UnderPrefix $loadedJvm[[int]$_.ProcessId] $Prefix)
+    })
+
+    # One entry per process, remembering how it was tied to this Java home.
+    $detectedBy = @{}
+    $runningAll = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $running) {
+        if (-not $detectedBy.ContainsKey([int]$p.ProcessId)) { $detectedBy[[int]$p.ProcessId] = "ExecutablePath"; $runningAll.Add($p) }
+    }
+    foreach ($p in $viaCmd) {
+        if (-not $detectedBy.ContainsKey([int]$p.ProcessId)) { $detectedBy[[int]$p.ProcessId] = "CommandLine"; $runningAll.Add($p) }
+    }
+    foreach ($p in $viaJvm) {
+        if (-not $detectedBy.ContainsKey([int]$p.ProcessId)) { $detectedBy[[int]$p.ProcessId] = "jvm.dll loaded"; $runningAll.Add($p) }
+    }
+
     $runningText = ($runningAll | Select-Object -First 3 | ForEach-Object { "{0}({1})" -f $_.Name, $_.ProcessId }) -join "; "
     $cmdHint = ""
     if ($runningAll.Count -gt 0 -and $runningAll[0].CommandLine) {
@@ -357,6 +434,33 @@ function Get-UsageEvidence {
         $cmdHint = Hide-Secrets ([string]$runningAll[0].CommandLine)
         if ($cmdHint.Length -gt 160) { $cmdHint = $cmdHint.Substring(0, 160) }
     }
+
+    # Who is consuming it: one record per running process.
+    $consumers = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $runningAll) {
+        $procId = [int]$p.ProcessId
+        $parentName = "(exited)"
+        if ($procById.ContainsKey([int]$p.ParentProcessId)) { $parentName = $procById[[int]$p.ParentProcessId].Name }
+        $svcNames = (@($services | Where-Object { [int]$_.ProcessId -eq $procId } | ForEach-Object { $_.Name }) -join "; ")
+        $started = ""
+        if ($p.CreationDate) { $started = ([datetime]$p.CreationDate).ToString("yyyy-MM-dd HH:mm") }
+        $cmdMasked = Hide-Secrets ([string]$p.CommandLine)
+        if ($cmdMasked.Length -gt 300) { $cmdMasked = $cmdMasked.Substring(0, 300) }
+        $consumers.Add([PSCustomObject]@{
+            ProcessName   = $p.Name
+            PID           = $procId
+            User          = (Get-ProcessOwnerText -ProcessId $procId)
+            SessionId     = $p.SessionId
+            Started       = $started
+            ParentProcess = ("{0}({1})" -f $parentName, $p.ParentProcessId)
+            ServiceName   = $svcNames
+            DetectedBy    = $detectedBy[$procId]
+            MainTarget    = (Hide-Secrets (Get-JavaMainTarget -CommandLine ([string]$p.CommandLine)))
+            CommandLine   = $cmdMasked
+        })
+    }
+    $usersText = (@($consumers | ForEach-Object { $_.User } | Sort-Object -Unique) -join "; ")
+    $consSvcText = (@($consumers | Where-Object { $_.ServiceName } | ForEach-Object { $_.ServiceName } | Sort-Object -Unique) -join "; ")
 
     $svcList = @()
     foreach ($s in @($services | Where-Object { Test-TextHasPath $_.PathName $Prefix })) {
@@ -406,6 +510,9 @@ function Get-UsageEvidence {
         OnPath    = $onPath
         JavaSoft  = $jsText
         Installer = $instText
+        Consumers = $consumers
+        Users     = $usersText
+        ConsumerServices = $consSvcText
     }
 }
 
@@ -488,6 +595,7 @@ foreach ($root in $driveRoots) {
 
 # --- Build rows ---
 $rows = New-Object System.Collections.Generic.List[object]
+$consumerRows = New-Object System.Collections.Generic.List[object]
 $counter = 0
 foreach ($h in $allHomes) {
     $counter++
@@ -512,6 +620,8 @@ foreach ($h in $allHomes) {
         EvidenceLevel  = $ev.Level
         RunningNow     = $ev.Running
         RunningCmdHint = $ev.CmdHint
+        RunningUsers   = $ev.Users
+        RunningServices = $ev.ConsumerServices
         Services       = $ev.Services
         ScheduledTasks = $ev.Tasks
         EnvVars        = $ev.EnvVars
@@ -521,6 +631,23 @@ foreach ($h in $allHomes) {
         NestedJre      = $info.NestedJre
         Notes          = $info.Notes
     })
+
+    foreach ($c in $ev.Consumers) {
+        $consumerRows.Add([PSCustomObject]@{
+            ComputerName  = $hostName
+            JavaHome      = $h
+            ProcessName   = $c.ProcessName
+            PID           = $c.PID
+            User          = $c.User
+            SessionId     = $c.SessionId
+            Started       = $c.Started
+            ParentProcess = $c.ParentProcess
+            ServiceName   = $c.ServiceName
+            DetectedBy    = $c.DetectedBy
+            MainTarget    = $c.MainTarget
+            CommandLine   = $c.CommandLine
+        })
+    }
 }
 
 # System launcher stubs (they only dispatch to the registered Java, so size/usage rules differ).
@@ -553,6 +680,8 @@ foreach ($exe in $stubExes) {
         EvidenceLevel  = $level
         RunningNow     = (($runningStub | Select-Object -First 3 | ForEach-Object { "{0}({1})" -f $_.Name, $_.ProcessId }) -join "; ")
         RunningCmdHint = ""
+        RunningUsers   = ""
+        RunningServices = ""
         Services       = ""
         ScheduledTasks = ""
         EnvVars        = ""
@@ -575,20 +704,53 @@ $registeredRows = @($registered | Select-Object @{n='ComputerName';e={$hostName}
 # JAR list (names only).
 $jarRows = @()
 if ($IncludeJars.IsPresent) {
-    $jarRows = @($allJars | ForEach-Object {
+    # Running Java processes whose command line is worth comparing against each JAR.
+    $consumerPidSet = @{}
+    foreach ($c in $consumerRows) { $consumerPidSet[[int]$c.PID] = $true }
+    $javaCmdProcs = @($procs | Where-Object {
+        $_.CommandLine -and ($_.Name -match '^javaw?\.exe$' -or $consumerPidSet.ContainsKey([int]$_.ProcessId))
+    })
+
+    $jarRows = foreach ($jar in $allJars) {
         $ver = ""
-        if ($_.Name -match '-(\d+(?:\.\d+)+)') { $ver = $Matches[1] }
+        if ($jar.Name -match '-(\d+(?:\.\d+)+)') { $ver = $Matches[1] }
         $hl = ""
-        if ($JarHighlight -and $_.Name -match $JarHighlight) { $hl = "MATCH" }
+        if ($JarHighlight -and $jar.Name -match $JarHighlight) { $hl = "MATCH" }
+
+        $dirWildcard = (Get-DirKey $jar.DirectoryName) + "*"
+        $strong = New-Object System.Collections.Generic.List[string]
+        $weak   = New-Object System.Collections.Generic.List[string]
+        foreach ($jp in $javaCmdProcs) {
+            $cl = [string]$jp.CommandLine
+            $label = ("{0}({1})" -f $jp.Name, $jp.ProcessId)
+            if ((Test-TextHasPath $cl $jar.FullName) -or (Test-TextHasPath $cl $dirWildcard)) {
+                $strong.Add($label)
+            } elseif (Test-TextHasPath $cl $jar.Name) {
+                $weak.Add($label)
+            }
+        }
+        $useLevel = ""
+        $usedBy = ""
+        if ($strong.Count -gt 0) {
+            $useLevel = "Referenced by running Java (path or classpath folder)"
+            $usedBy = (($strong | Select-Object -First 3) -join "; ")
+        } elseif ($weak.Count -gt 0) {
+            $useLevel = "File name appears in a running Java command line (path unknown)"
+            $usedBy = (($weak | Select-Object -First 3) -join "; ")
+        }
+
         [PSCustomObject]@{
             ComputerName    = $hostName
-            Directory       = $_.DirectoryName
-            Name            = $_.Name
-            SizeKB          = [math]::Round($_.Length / 1KB, 0)
+            Directory       = $jar.DirectoryName
+            Name            = $jar.Name
+            SizeKB          = [math]::Round($jar.Length / 1KB, 0)
             VersionFromName = $ver
             Highlight       = $hl
+            InUseByRunning  = $useLevel
+            ReferencedBy    = $usedBy
         }
-    })
+    }
+    $jarRows = @($jarRows)
 }
 
 # --- Export ---
@@ -631,9 +793,34 @@ if ($rowsSorted.Count -eq 0) {
     $rowsSorted | Select-Object HomePath, Type, Version, SizeMB, Classification, EvidenceLevel |
         Format-Table -AutoSize -Wrap
 }
+if ($consumerRows.Count -gt 0) {
+    Write-Host ""
+    $userCount = @($consumerRows | ForEach-Object { $_.User } | Sort-Object -Unique).Count
+    Write-Info ("Who is using Java right now: {0} process(es), {1} distinct user(s)" -f $consumerRows.Count, $userCount)
+    foreach ($grp in ($consumerRows | Group-Object JavaHome | Sort-Object Name)) {
+        $homeRow = $rows | Where-Object { $_.HomePath -eq $grp.Name } | Select-Object -First 1
+        Write-Host ""
+        Write-Host ("{0}  [{1} {2}]" -f $grp.Name, $homeRow.Type, $homeRow.Version) -ForegroundColor Cyan
+        foreach ($c in $grp.Group) {
+            $svc = "-"
+            if ($c.ServiceName) { $svc = $c.ServiceName }
+            $runs = "-"
+            if ($c.MainTarget) { $runs = $c.MainTarget }
+            Write-Host ("  {0} (PID {1}) | user: {2} | session: {3} | service: {4} | runs: {5} | via: {6}" -f $c.ProcessName, $c.PID, $c.User, $c.SessionId, $svc, $runs, $c.DetectedBy)
+        }
+    }
+}
 if ($IncludeJars.IsPresent) {
     $highlightCount = @($jarRows | Where-Object { $_.Highlight -eq "MATCH" }).Count
     Write-Info ("JAR files outside Java homes: {0} (highlight '{1}': {2})" -f $jarRows.Count, $JarHighlight, $highlightCount)
+    $inUseJars = @($jarRows | Where-Object { $_.InUseByRunning -like "Referenced by*" })
+    if ($inUseJars.Count -gt 0) {
+        Write-Host ""
+        Write-Info ("JARs referenced by a running Java: {0} (showing up to 25)" -f $inUseJars.Count)
+        foreach ($j in ($inUseJars | Select-Object -First 25)) {
+            Write-Host ("  {0}\{1}  <-  {2}" -f $j.Directory, $j.Name, $j.ReferencedBy)
+        }
+    }
 }
 Write-Info ("Elapsed: {0:N1} minute(s)" -f ((Get-Date) - $startTime).TotalMinutes)
 Write-Host ""
