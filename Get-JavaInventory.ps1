@@ -71,6 +71,16 @@
     example service wrappers such as Tomcat's). It reads the module list of
     every process, so it is slower and heavier; leave it off unless needed.
 
+.PARAMETER FindJavaFx
+    Lists JavaFX (OpenJFX) JAR files found OUTSIDE Java homes: SDK folders and
+    application lib folders (names starting with javafx, jfxrt or openjfx),
+    grouped by folder with the version when it can be read. It is much lighter
+    than -IncludeJars because it keeps only those file names. Separately, and
+    always on, every Java home is checked for bundled JavaFX (JavaFx and
+    JavaFxDetail columns). Those markers are best effort and vendor dependent:
+    jfxrt.jar (Java 8), JavaFX native libraries such as glass.dll and
+    javafx_iio.dll, javafx.*.jmod files, and javafx.properties.
+
 .EXAMPLE
     .\Get-JavaInventory.ps1
     Scans all fixed drives and writes the CSV files.
@@ -107,7 +117,8 @@ param(
     [string]$OutputDir = (Join-Path $env:ProgramData "Java_Inventory"),
     [switch]$IncludeJars,
     [string]$JarHighlight = "log4j",
-    [switch]$CheckLoadedJvm
+    [switch]$CheckLoadedJvm,
+    [switch]$FindJavaFx
 )
 
 $ErrorActionPreference = "Continue"
@@ -226,8 +237,11 @@ function Read-ReleaseFile {
 $excludedNames = @('$RECYCLE.BIN', 'System Volume Information', 'WinSxS', 'node_modules', '.git',
                    'Cache', 'Code Cache', 'GPUCache', 'CachedData', 'Package Cache')
 
+# JavaFX (OpenJFX) JAR file names: javafx.base.jar, javafx-controls-17.0.2-win.jar, jfxrt.jar, openjfx-*.jar
+$fxNameRegex = '^(javafx|jfxrt|openjfx)'
+
 function Find-JavaItems {
-    param([string]$Root, [int]$MaxDepth, [bool]$CollectJars)
+    param([string]$Root, [int]$MaxDepth, [bool]$CollectJars, [string]$JarNameFilter)
 
     $homes = New-Object System.Collections.Generic.List[string]
     $jars  = New-Object System.Collections.Generic.List[object]
@@ -246,7 +260,7 @@ function Find-JavaItems {
 
         if ($CollectJars) {
             Get-ChildItem -LiteralPath $dir -File -Filter "*.jar" -Force -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension -ieq ".jar" } |
+                Where-Object { $_.Extension -ieq ".jar" -and (-not $JarNameFilter -or $_.Name -match $JarNameFilter) } |
                 ForEach-Object { $jars.Add($_) }
         }
 
@@ -543,10 +557,40 @@ function Get-JavaHomeInfo {
         Measure-Object -Property Length -Sum).Sum
     if (-not $bytes) { $bytes = 0 }
 
+    # JavaFX (OpenJFX) bundled in this Java home? Markers are best effort and vendor dependent.
+    $fxMarkers = @()
+    foreach ($m in @("jre\lib\ext\jfxrt.jar", "lib\ext\jfxrt.jar",
+                     "jre\bin\javafx_iio.dll", "bin\javafx_iio.dll",
+                     "jre\bin\glass.dll", "bin\glass.dll")) {
+        if (Test-Path -LiteralPath (Join-Path $HomePath $m)) { $fxMarkers += $m }
+    }
+    $fxJmods = @(Get-ChildItem -LiteralPath (Join-Path $HomePath "jmods") -Filter "javafx.*.jmod" -ErrorAction SilentlyContinue)
+    if ($fxJmods.Count -gt 0) { $fxMarkers += ("jmods\javafx.*.jmod x{0}" -f $fxJmods.Count) }
+    $fxVersion = ""
+    foreach ($pf in @("lib\javafx.properties", "jre\lib\javafx.properties")) {
+        $propsFile = Join-Path $HomePath $pf
+        if (Test-Path -LiteralPath $propsFile) {
+            $fxMarkers += $pf
+            $verLine = Get-Content -LiteralPath $propsFile -ErrorAction SilentlyContinue |
+                Where-Object { $_ -match '^\s*javafx\.(runtime\.)?version\s*=' } | Select-Object -First 1
+            if ($verLine) { $fxVersion = ($verLine -split '=', 2)[1].Trim() }
+            break
+        }
+    }
+    $fxFlag = ""
+    $fxDetail = ""
+    if ($fxMarkers.Count -gt 0) {
+        $fxFlag = "yes"
+        $fxDetail = ($fxMarkers -join "; ")
+        if ($fxVersion) { $fxDetail = ("version {0}; {1}" -f $fxVersion, $fxDetail) }
+    }
+
     $created = ""
     try { $created = (Get-Item -LiteralPath $HomePath).CreationTime.ToString("yyyy-MM-dd") } catch { }
 
     return [PSCustomObject]@{
+        JavaFx         = $fxFlag
+        JavaFxDetail   = $fxDetail
         Type           = $type
         Version        = $version
         RuntimeVersion = $rel["JAVA_RUNTIME_VERSION"]
@@ -587,7 +631,10 @@ $allJars  = New-Object System.Collections.Generic.List[object]
 
 foreach ($root in $driveRoots) {
     Write-Info "Scanning $root ..."
-    $found = Find-JavaItems -Root $root -MaxDepth $ScanDepth -CollectJars $IncludeJars.IsPresent
+    $collectJars = ($IncludeJars.IsPresent -or $FindJavaFx.IsPresent)
+    $jarFilter = $null
+    if ($FindJavaFx.IsPresent -and -not $IncludeJars.IsPresent) { $jarFilter = $fxNameRegex }
+    $found = Find-JavaItems -Root $root -MaxDepth $ScanDepth -CollectJars $collectJars -JarNameFilter $jarFilter
     foreach ($h in $found.Homes) { $allHomes.Add($h) }
     foreach ($j in $found.Jars)  { $allJars.Add($j) }
     Write-Info ("  {0}: {1} Java home(s)" -f $root, $found.Homes.Count)
@@ -629,6 +676,8 @@ foreach ($h in $allHomes) {
         JavaSoftKeys   = $ev.JavaSoft
         InstallerEntry = $ev.Installer
         NestedJre      = $info.NestedJre
+        JavaFx         = $info.JavaFx
+        JavaFxDetail   = $info.JavaFxDetail
         Notes          = $info.Notes
     })
 
@@ -689,6 +738,8 @@ foreach ($exe in $stubExes) {
         JavaSoftKeys   = ""
         InstallerEntry = ""
         NestedJre      = $false
+        JavaFx         = ""
+        JavaFxDetail   = ""
         Notes          = "File: $exe. Stub that dispatches to the registered Java; not evaluated for usage like a full runtime."
     })
 }
@@ -753,6 +804,37 @@ if ($IncludeJars.IsPresent) {
     $jarRows = @($jarRows)
 }
 
+# JavaFX files outside Java homes (SDK folders, application lib folders).
+$fxRows = @()
+if ($FindJavaFx.IsPresent) {
+    $fxVersionCache = @{}
+    $fxRows = @(foreach ($jar in $allJars) {
+        if ($jar.Name -match $fxNameRegex) {
+            $fxDir = $jar.DirectoryName
+            if (-not $fxVersionCache.ContainsKey($fxDir)) {
+                $dirVersion = ""
+                $dirProps = Join-Path $fxDir "javafx.properties"
+                if (Test-Path -LiteralPath $dirProps) {
+                    $dirLine = Get-Content -LiteralPath $dirProps -ErrorAction SilentlyContinue |
+                        Where-Object { $_ -match '^\s*javafx\.(runtime\.)?version\s*=' } | Select-Object -First 1
+                    if ($dirLine) { $dirVersion = ($dirLine -split '=', 2)[1].Trim() }
+                }
+                $fxVersionCache[$fxDir] = $dirVersion
+            }
+            $nameVersion = ""
+            if ($jar.Name -match '-(\d+(?:\.\d+)+)') { $nameVersion = $Matches[1] }
+            [PSCustomObject]@{
+                ComputerName          = $hostName
+                Directory             = $fxDir
+                Name                  = $jar.Name
+                SizeKB                = [math]::Round($jar.Length / 1KB, 0)
+                VersionFromName       = $nameVersion
+                VersionFromProperties = $fxVersionCache[$fxDir]
+            }
+        }
+    })
+}
+
 # --- Export ---
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 if ($isAdmin) {
@@ -778,6 +860,7 @@ Export-IfAny -Data $rowsSorted     -Label "JavaHomes"
 Export-IfAny -Data $registeredRows -Label "RegisteredJavaProducts"
 Export-IfAny -Data $viaPath        -Label "TasksCallingJavaViaPath"
 Export-IfAny -Data $jarRows        -Label "Jars"
+Export-IfAny -Data $fxRows         -Label "JavaFxFiles"
 
 # --- Summary ---
 Write-Host ""
@@ -792,6 +875,31 @@ if ($rowsSorted.Count -eq 0) {
     Write-Host ""
     $rowsSorted | Select-Object HomePath, Type, Version, SizeMB, Classification, EvidenceLevel |
         Format-Table -AutoSize -Wrap
+}
+$fxHomes = @($rowsSorted | Where-Object { $_.JavaFx -eq "yes" })
+if ($fxHomes.Count -gt 0) {
+    Write-Host ""
+    Write-Info ("Java homes that bundle JavaFX: {0}" -f $fxHomes.Count)
+    foreach ($fh in $fxHomes) {
+        Write-Host ("  {0}  [{1}]" -f $fh.HomePath, $fh.JavaFxDetail)
+    }
+}
+if ($FindJavaFx.IsPresent) {
+    Write-Host ""
+    if ($fxRows.Count -eq 0) {
+        Write-Info "JavaFX JAR files outside Java homes: none found."
+    } else {
+        $fxDirGroups = @($fxRows | Group-Object Directory | Sort-Object Name)
+        Write-Info ("JavaFX JAR files outside Java homes: {0} file(s) in {1} folder(s)" -f $fxRows.Count, $fxDirGroups.Count)
+        foreach ($g in $fxDirGroups) {
+            $versions = @($g.Group | ForEach-Object {
+                if ($_.VersionFromProperties) { $_.VersionFromProperties } else { $_.VersionFromName }
+            } | Where-Object { $_ } | Sort-Object -Unique)
+            $versionText = "unknown"
+            if ($versions.Count -gt 0) { $versionText = ($versions -join ", ") }
+            Write-Host ("  {0}  ({1} file(s); version: {2})" -f $g.Name, $g.Count, $versionText)
+        }
+    }
 }
 if ($consumerRows.Count -gt 0) {
     Write-Host ""
@@ -819,9 +927,40 @@ if ($consumerRows.Count -gt 0) {
     }
 }
 if ($IncludeJars.IsPresent) {
-    $highlightCount = @($jarRows | Where-Object { $_.Highlight -eq "MATCH" }).Count
-    Write-Info ("JAR files outside Java homes: {0} (highlight '{1}': {2})" -f $jarRows.Count, $JarHighlight, $highlightCount)
-    $inUseJars = @($jarRows | Where-Object { $_.InUseByRunning -like "Referenced by*" })
+    # One pass over the JAR list (hashtable counters are cheap even with 100k+ JARs):
+    # files per folder, highlighted names, and JARs referenced by a running Java.
+    $dirCounts  = @{}
+    $nameCounts = @{}
+    $highlightCount = 0
+    $inUseJars = New-Object System.Collections.Generic.List[object]
+    foreach ($jr in $jarRows) {
+        if ($dirCounts.ContainsKey($jr.Directory)) { $dirCounts[$jr.Directory]++ } else { $dirCounts[$jr.Directory] = 1 }
+        if ($jr.Highlight -eq "MATCH") {
+            $highlightCount++
+            if ($nameCounts.ContainsKey($jr.Name)) { $nameCounts[$jr.Name]++ } else { $nameCounts[$jr.Name] = 1 }
+        }
+        if ($jr.InUseByRunning) {
+            if ($jr.InUseByRunning -like "Referenced by*") { $inUseJars.Add($jr) }
+        }
+    }
+
+    Write-Host ""
+    Write-Info ("JAR files outside Java homes: {0} file(s) in {1} folder(s) (highlight '{2}': {3} file(s))" -f $jarRows.Count, $dirCounts.Count, $JarHighlight, $highlightCount)
+
+    Write-Host ""
+    Write-Info "Folders with the most JAR files (top 10):"
+    foreach ($entry in ($dirCounts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10)) {
+        Write-Host ("  {0,7}  {1}" -f $entry.Value, $entry.Key)
+    }
+
+    if ($nameCounts.Count -gt 0) {
+        Write-Host ""
+        Write-Info ("Distinct '{0}' JAR file names: {1} (top 15 by number of copies):" -f $JarHighlight, $nameCounts.Count)
+        foreach ($entry in ($nameCounts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 15)) {
+            Write-Host ("  {0,5} x  {1}" -f $entry.Value, $entry.Key)
+        }
+    }
+
     if ($inUseJars.Count -gt 0) {
         Write-Host ""
         Write-Info ("JARs referenced by a running Java: {0} (showing up to 25)" -f $inUseJars.Count)
